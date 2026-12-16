@@ -12,65 +12,23 @@ pub fn shape(s: &str) -> String {
 
 pub fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
-    f.font_data.insert("ar".into(), egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf")));
+    f.font_data.insert("inter".into(), egui::FontData::from_static(include_bytes!("../assets/inter.ttf")));
+    f.font_data.insert("plex".into(), egui::FontData::from_static(include_bytes!("../assets/plex.ttf")));
     let list = f.families.entry(egui::FontFamily::Proportional).or_default();
-    list.push("ar".into());
-    if let Ok(b) = std::fs::read("/system/fonts/Roboto-Regular.ttf") {
-        f.font_data.insert("roboto".into(), egui::FontData::from_owned(b));
-        list.insert(0, "roboto".into());
-    }
+    list.insert(0, "inter".into());
+    list.insert(1, "plex".into());
     ctx.set_fonts(f);
 }
 
-pub struct Edit {
-    path: PathBuf,
-    base: DynamicImage,
-    turns: u8,
-    flip: bool,
-    filter: u8,
-    bright: i32,
-    crop: u8,
-    preview: Option<egui::TextureHandle>,
-}
-
-impl Edit {
-    fn apply(&self, mut img: DynamicImage) -> DynamicImage {
-        let ratio = [0.0, 1.0, 4.0 / 3.0, 16.0 / 9.0][self.crop as usize];
-        img = match self.turns { 1 => img.rotate90(), 2 => img.rotate180(), 3 => img.rotate270(), _ => img };
-        if self.flip { img = img.fliph(); }
-        if ratio > 0.0 {
-            let (w, h) = (img.width(), img.height());
-            let cw = w.min((h as f32 * ratio) as u32).max(1);
-            let ch = h.min((cw as f32 / ratio) as u32).max(1);
-            img = img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch);
-        }
-        img = match self.filter {
-            1 => img.grayscale(),
-            2 | 3 | 4 => {
-                let k = match self.filter { 2 => [1.15, 1.0, 0.8], 3 => [1.15, 1.05, 0.95], _ => [0.85, 1.0, 1.15] };
-                let src = if self.filter == 2 { img.grayscale() } else { img };
-                let mut rgb = src.to_rgb8();
-                for p in rgb.pixels_mut() {
-                    for i in 0..3 { p[i] = (p[i] as f32 * k[i]).min(255.0) as u8; }
-                }
-                DynamicImage::ImageRgb8(rgb)
-            }
-            5 => img.adjust_contrast(30.0),
-            _ => img,
-        };
-        img.brighten(self.bright)
-    }
-}
-
-fn load(path: &Path) -> Option<DynamicImage> {
-    let mut d = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
-    let o = d.orientation().ok();
-    let mut img = DynamicImage::from_decoder(d).ok()?;
-    if let Some(o) = o { img.apply_orientation(o); }
-    Some(img)
-}
+const MONTHS: [&str; 12] = ["كانون الثاني", "شباط", "آذار", "نيسان", "أيار", "حزيران", "تموز", "آب", "أيلول", "تشرين الأول", "تشرين الثاني", "كانون الأول"];
 
 impl MiniShell {
+    pub fn month(&self, t: SystemTime) -> String {
+        let d = DateTime::<Local>::from(t);
+        let n: usize = d.format("%m").to_string().parse().unwrap_or(1);
+        if self.arabic { format!("{} {}", d.format("%Y"), shape(MONTHS[n - 1])) } else { d.format("%B %Y").to_string() }
+    }
+
     pub fn tr(&self, en: &str, ar: &str) -> String {
         if self.arabic { shape(ar) } else { en.to_string() }
     }
@@ -83,26 +41,40 @@ impl MiniShell {
 
     pub fn settings(&mut self, ui: &mut egui::Ui) {
         let before = (self.dark, self.arabic, self.columns);
-        ui.add_space(12.0);
-        ui.label(self.tr("Appearance", "المظهر"));
-        ui.horizontal(|ui| {
-            let (l, d) = (self.tr("Light", "نهاري"), self.tr("Dark", "ليلي"));
-            ui.selectable_value(&mut self.dark, false, l);
-            ui.selectable_value(&mut self.dark, true, d);
+        let card = |ui: &mut egui::Ui, title: String, body: &mut dyn FnMut(&mut egui::Ui)| {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(title).size(13.0).weak());
+            egui::Frame::none().fill(ui.visuals().faint_bg_color).rounding(14.0).inner_margin(14.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                body(ui);
+            });
+        };
+        let (light, dark) = (self.tr("Light", "نهاري"), self.tr("Dark", "ليلي"));
+        card(ui, self.tr("Appearance", "المظهر"), &mut |ui| {
+            ui.columns(2, |c| {
+                c[0].vertical_centered_justified(|ui| ui.selectable_value(&mut self.dark, false, light.as_str()));
+                c[1].vertical_centered_justified(|ui| ui.selectable_value(&mut self.dark, true, dark.as_str()));
+            });
         });
-        ui.separator();
-        ui.label(self.tr("Language", "اللغة"));
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.arabic, false, "English");
-            ui.selectable_value(&mut self.arabic, true, shape("العربية"));
+        card(ui, self.tr("Language", "اللغة"), &mut |ui| {
+            ui.columns(2, |c| {
+                c[0].vertical_centered_justified(|ui| ui.selectable_value(&mut self.arabic, false, "English"));
+                c[1].vertical_centered_justified(|ui| ui.selectable_value(&mut self.arabic, true, shape("العربية")));
+            });
         });
-        ui.separator();
-        ui.label(self.tr("Photos per row", "عدد الصور في الصف"));
-        ui.add(egui::Slider::new(&mut self.columns, 2..=5));
-        ui.separator();
-        if ui.button(self.tr("Rescan library", "تحديث المكتبة")).clicked() { self.rescan(); }
-        ui.separator();
-        ui.weak("Ali 150 • 0.2");
+        card(ui, self.tr("Photos per row", "عدد الصور في الصف"), &mut |ui| {
+            ui.columns(4, |c| {
+                for (i, ui) in c.iter_mut().enumerate() {
+                    ui.vertical_centered_justified(|ui| ui.selectable_value(&mut self.columns, i + 2, (i + 2).to_string()));
+                }
+            });
+        });
+        let update = self.tr("Update library", "تحديث المكتبة");
+        card(ui, self.tr("Library", "المكتبة"), &mut |ui| {
+            if ui.button(update.as_str()).clicked() { self.rescan(); }
+        });
+        ui.add_space(14.0);
+        ui.weak("Ali 150 • 0.3");
         if before != (self.dark, self.arabic, self.columns) { self.save_settings(); }
     }
 
@@ -126,60 +98,4 @@ impl MiniShell {
         self.show_info = open;
     }
 
-    pub fn start_edit(&mut self, path: PathBuf) {
-        if let Some(img) = load(&path) {
-            self.edit = Some(Edit { path, base: img.thumbnail(1200, 1200), turns: 0, flip: false, filter: 0, bright: 0, crop: 0, preview: None });
-        }
-    }
-
-    pub fn editor(&mut self, ui: &mut egui::Ui) {
-        let Some(mut e) = self.edit.take() else { return };
-        let (mut close, mut save, mut changed) = (false, false, false);
-        ui.horizontal(|ui| {
-            close = ui.button(self.tr("Cancel", "إلغاء")).clicked();
-            save = ui.button(self.tr("Save copy", "حفظ نسخة")).clicked();
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(self.tr("Rotate", "تدوير")).clicked() { e.turns = (e.turns + 1) % 4; changed = true; }
-            if ui.button(self.tr("Flip", "قلب")).clicked() { e.flip = !e.flip; changed = true; }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(self.tr("Crop", "قص"));
-            for (i, n) in [self.tr("Original", "الأصلي"), "1:1".into(), "4:3".into(), "16:9".into()].into_iter().enumerate() {
-                changed |= ui.selectable_value(&mut e.crop, i as u8, n).changed();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let names = [("None", "بدون"), ("Mono", "أبيض وأسود"), ("Sepia", "بني"), ("Warm", "دافئ"), ("Cool", "بارد"), ("Vivid", "قوي")];
-            for (i, (en, ar)) in names.into_iter().enumerate() {
-                changed |= ui.selectable_value(&mut e.filter, i as u8, self.tr(en, ar)).changed();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Brightness", "السطوع"));
-            changed |= ui.add(egui::Slider::new(&mut e.bright, -80..=80)).changed();
-        });
-        if changed || e.preview.is_none() {
-            let rgba = e.apply(e.base.clone()).to_rgba8();
-            let img = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-            e.preview = Some(ui.ctx().load_texture("edit", img, egui::TextureOptions::LINEAR));
-        }
-        if let Some(t) = &e.preview {
-            let s = t.size_vec2();
-            let a = ui.available_size();
-            ui.image((t.id(), s * (a.x / s.x).min(a.y / s.y)));
-        }
-        if save {
-            let dir = Path::new(if cfg!(target_os = "android") { "/sdcard/Pictures/Ali150" } else { "." });
-            let stamp = Local::now().format("%Y%m%d_%H%M%S");
-            let ok = load(&e.path).is_some_and(|img| {
-                std::fs::create_dir_all(dir).is_ok()
-                    && e.apply(img).to_rgb8().save(dir.join(format!("edit_{stamp}.jpg"))).is_ok()
-            });
-            if ok { self.open = None; self.rescan(); return; }
-            self.error = true;
-        }
-        if self.error { ui.colored_label(Color32::RED, self.tr("Could not save", "تعذر الحفظ")); }
-        if close { self.error = false; } else { self.edit = Some(e); }
-    }
 }

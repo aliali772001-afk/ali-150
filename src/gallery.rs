@@ -8,7 +8,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[path = "extras.rs"]
 pub mod extras;
-use extras::{is_video, Edit};
+use extras::is_video;
+#[path = "editor.rs"]
+mod editor;
+use editor::Edit;
+#[path = "thumbs.rs"]
+mod thumbs;
 
 const ACCENT: Color32 = Color32::from_rgb(0, 122, 110);
 
@@ -76,7 +81,11 @@ pub struct MiniShell {
     photos: Vec<Photo>,
     scan_rx: Option<Receiver<Vec<Photo>>>,
     last_scan: Instant,
-    jobs: Option<Sender<Job>>,
+    jobs: Option<thumbs::Queue>,
+    used: HashMap<Job, u64>,
+    frame: u64,
+    focused: bool,
+    video_error: bool,
     done: Option<Receiver<Done>>,
     cache: HashMap<Job, Option<egui::TextureHandle>>,
     favorites: HashSet<PathBuf>,
@@ -119,6 +128,10 @@ impl MiniShell {
             scan_rx: None,
             last_scan: Instant::now() - Duration::from_secs(10),
             jobs: None,
+            used: HashMap::new(),
+            frame: 0,
+            focused: true,
+            video_error: false,
             done: None,
             cache: HashMap::new(),
             favorites,
@@ -154,28 +167,20 @@ impl MiniShell {
     }
 
     fn start_worker(&mut self, ctx: egui::Context) {
-        let (jtx, jrx) = channel::<Job>();
-        let (dtx, drx) = channel::<Done>();
-        std::thread::spawn(move || {
-            for job in jrx {
-                let img = decode(&job.0, job.1);
-                if dtx.send((job, img)).is_err() {
-                    break;
-                }
-                ctx.request_repaint();
-            }
-        });
-        self.jobs = Some(jtx);
-        self.done = Some(drx);
+        let dir = self.settings_file.as_ref().and_then(|f| f.parent()).map(|d| d.join("thumbs"));
+        let (q, rx) = thumbs::start(ctx, dir);
+        self.jobs = Some(q);
+        self.done = Some(rx);
     }
 
     fn texture(&mut self, index: usize, max: u32) -> Option<egui::TextureHandle> {
         let job = (self.photos[index].path.clone(), max);
+        self.used.insert(job.clone(), self.frame);
         if let Some(t) = self.cache.get(&job) {
             return t.clone();
         }
-        if let Some(tx) = &self.jobs {
-            let _ = tx.send(job.clone());
+        if let Some(q) = &self.jobs {
+            thumbs::push(q, job.clone());
         }
         self.cache.insert(job, None);
         None
@@ -199,7 +204,7 @@ impl MiniShell {
             if is_video(&self.photos[index].path) {
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(32.0), ACCENT);
             } else
-            if let Some(t) = self.texture(index, 240) {
+            if let Some(t) = self.texture(index, 256) {
                 let s = t.size_vec2();
                 let m = s.x.min(s.y);
                 let half = vec2(m / s.x, m / s.y) * 0.5;
@@ -216,7 +221,7 @@ impl MiniShell {
         let side = (ui.available_width() - 2.0 * (n as f32 - 1.0)) / n as f32;
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for &i in &self.shown {
-            let month = DateTime::<Local>::from(self.photos[i].time).format("%B %Y").to_string();
+            let month = self.month(self.photos[i].time);
             match groups.last_mut() {
                 Some((m, v)) if *m == month => v.push(i),
                 _ => groups.push((month, vec![i])),
@@ -231,6 +236,7 @@ impl MiniShell {
                     for &i in row {
                         if self.tile(ui, i, side).clicked() {
                             self.open = Some(i);
+                            self.video_error = false;
                             self.zoom = 1.0;
                             self.pan = egui::Vec2::ZERO;
                         }
@@ -258,7 +264,7 @@ impl MiniShell {
                         if self.tile(ui, items[0], side).clicked() {
                             self.album = Some(dir.clone());
                         }
-                        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Storage");
+                        let name = dir.file_name().and_then(|n| n.to_str()).map(str::to_string).unwrap_or_else(|| self.tr("Storage", "الذاكرة"));
                         ui.strong(name);
                         ui.weak(items.len().to_string());
                     });
@@ -272,11 +278,12 @@ impl MiniShell {
         let pos = self.shown.iter().position(|&i| i == index).unwrap_or(0);
         let path = self.photos[index].path.clone();
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("< Back").size(20.0)).clicked() {
+            if ui.button(egui::RichText::new(self.tr("< Back", "رجوع >")).size(20.0)).clicked() {
                 self.open = None;
             }
             let date = DateTime::<Local>::from(self.photos[index].time);
-            ui.label(date.format("%d %b").to_string());
+            let full = self.month(self.photos[index].time);
+            ui.label(format!("{} {}", date.format("%d"), full));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fav = self.favorites.contains(&path);
                 if !is_video(&path) && ui.button(self.tr("Edit", "تعديل")).clicked() {
@@ -318,12 +325,15 @@ impl MiniShell {
         if is_video(&path) {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(80.0), ACCENT);
             if resp.clicked() {
-                play(&path);
+                self.video_error = !play(&path);
+            }
+            if self.video_error {
+                ui.painter().text(rect.center() + vec2(0.0, 70.0), Align2::CENTER_CENTER, self.tr("Could not play this video", "تعذر تشغيل الفيديو"), FontId::proportional(16.0), Color32::RED);
             }
             return;
         }
         // Show the thumbnail until the large version is ready.
-        let small = self.texture(index, 240);
+        let small = self.texture(index, 256);
         if let Some(t) = self.texture(index, 2048).or(small) {
             let s = t.size_vec2();
             let fit = (rect.width() / s.x).min(rect.height() / s.y) * self.zoom;
@@ -331,7 +341,7 @@ impl MiniShell {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter_at(rect).image(t.id(), target, uv, Color32::WHITE);
         } else {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading…", FontId::proportional(16.0), Color32::GRAY);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.tr("Loading…", "جارٍ التحميل"), FontId::proportional(16.0), Color32::GRAY);
         }
     }
 }
@@ -343,10 +353,22 @@ impl eframe::App for MiniShell {
             self.rescan();
         }
         if let Some(list) = self.scan_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            let current = self.open.and_then(|i| self.photos.get(i)).map(|p| p.path.clone());
             self.photos = list;
             self.scan_rx = None;
-            self.open = None;
+            self.open = current.and_then(|c| self.photos.iter().position(|p| p.path == c));
+            if let Some(q) = &self.jobs {
+                for p in self.photos.iter().filter(|p| !is_video(&p.path)) {
+                    thumbs::push(q, (p.path.clone(), 0));
+                }
+            }
         }
+        // Pick up new files when the app comes back to the front.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused && self.scan_rx.is_none() {
+            self.rescan();
+        }
+        self.focused = focused;
         // Retry while empty, so photos appear once permission is granted.
         if self.photos.is_empty() {
             if self.scan_rx.is_none() && self.last_scan.elapsed() > Duration::from_secs(2) {
@@ -354,8 +376,10 @@ impl eframe::App for MiniShell {
             }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        if self.cache.len() > 400 {
-            self.cache.clear();
+        self.frame += 1;
+        if self.cache.len() > 600 {
+            let (used, now) = (&self.used, self.frame);
+            self.cache.retain(|k, t| t.is_none() || used.get(k).is_some_and(|&f| f + 120 > now));
         }
         while let Some((job, img)) = self.done.as_ref().and_then(|r| r.try_recv().ok()) {
             if let Some(img) = img {
@@ -364,7 +388,7 @@ impl eframe::App for MiniShell {
             }
         }
 
-        ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_visuals(if self.dark || self.edit.is_some() { egui::Visuals::dark() } else { egui::Visuals::light() });
 
         self.shown = (0..self.photos.len())
             .filter(|&i| {
@@ -423,11 +447,6 @@ impl eframe::App for MiniShell {
                     self.album = None;
                 }
                 ui.label(egui::RichText::new(title).size(30.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⟳").clicked() {
-                        self.rescan();
-                    }
-                });
             });
             if self.tab == Tab::Settings {
                 self.settings(ui);
@@ -443,7 +462,7 @@ impl eframe::App for MiniShell {
                 if self.tab == Tab::Albums && self.album.is_none() {
                     self.albums(ui);
                 } else if self.shown.is_empty() {
-                    ui.weak(self.tr("Nothing here yet. Allow access, then tap ⟳", "لا يوجد شيء، اسمح بالوصول ثم حدّث"));
+                    ui.weak(self.tr("Nothing here yet. Allow photo access", "لا يوجد شيء، اسمح بالوصول إلى الصور"));
                 } else {
                     self.grid(ui);
                 }
@@ -453,9 +472,11 @@ impl eframe::App for MiniShell {
 }
 
 #[cfg(not(target_os = "android"))]
-fn play(_: &Path) {}
+fn play(_: &Path) -> bool {
+    false
+}
 
 #[cfg(target_os = "android")]
-fn play(path: &Path) {
-    let _ = crate::play_video(path);
+fn play(path: &Path) -> bool {
+    crate::play_video(path)
 }

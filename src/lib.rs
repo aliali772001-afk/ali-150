@@ -71,30 +71,10 @@ fn request_storage_permissions(
 #[cfg(target_os = "android")]
 static APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> = std::sync::OnceLock::new();
 
-/// Opens the video in the phone's own player.
 #[cfg(target_os = "android")]
-pub(crate) fn play_video(path: &std::path::Path) -> jni::errors::Result<()> {
-    use jni::objects::{JObject, JValue};
-    let Some(app) = APP.get() else { return Ok(()) };
-    // SAFETY: both pointers come from the running AndroidApp.
-    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) }?;
-    let mut env = vm.attach_current_thread()?;
-    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+mod video;
 
-    // Allow handing a file:// address to another app.
-    let builder = env.new_object("android/os/StrictMode$VmPolicy$Builder", "()V", &[])?;
-    let policy = env.call_method(&builder, "build", "()Landroid/os/StrictMode$VmPolicy;", &[])?.l()?;
-    env.call_static_method("android/os/StrictMode", "setVmPolicy", "(Landroid/os/StrictMode$VmPolicy;)V", &[JValue::Object(&policy)])?;
-
-    let text = env.new_string(format!("file://{}", path.to_string_lossy().replace('%', "%25").replace('#', "%23").replace('?', "%3F")))?;
-    let uri = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&text)])?.l()?;
-    let action = env.new_string("android.intent.action.VIEW")?;
-    let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
-    let mime = env.new_string("video/*")?;
-    env.call_method(&intent, "setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&uri), JValue::Object(&mime)])?;
-    let result = env.call_method(&activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)]);
-    if result.is_err() {
-        env.exception_clear()?;
-    }
-    Ok(())
+#[cfg(target_os = "android")]
+pub(crate) fn play_video(path: &std::path::Path) -> bool {
+    APP.get().is_some_and(|a| video::play(a.vm_as_ptr().cast(), a.activity_as_ptr().cast(), &path.to_string_lossy()).unwrap_or(false))
 }
