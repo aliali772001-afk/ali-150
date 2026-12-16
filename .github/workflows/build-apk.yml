@@ -1,0 +1,58 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & Build Tools
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/26.1.10909125" >> $GITHUB_ENV
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk
+
+      # A release APK must be signed. This key is temporary (new on every build).
+      - name: Create signing key
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/release.keystore" \
+            -storepass android123 -keypass android123 -alias ali150 \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Ali 150"
+          echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/release.keystore" >> $GITHUB_ENV
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android123" >> $GITHUB_ENV
+
+      - name: Build APK (Release)
+        run: cargo apk build --release --lib
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ali-150-apk
+          path: target/release/apk/*.apk
+          if-no-files-found: error
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Ali 150 - build ${{ github.run_number }}
+          files: target/release/apk/*.apk
