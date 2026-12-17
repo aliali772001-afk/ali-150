@@ -10,6 +10,20 @@ use std::time::{Duration, Instant};
 
 type P = *mut c_void;
 
+const LOG: &str = "/data/data/com.ali150.app/files/video.log";
+
+/// Written straight to disk so it survives a crash.
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all("/data/data/com.ali150.app/files");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+pub fn read_log() -> String {
+    std::fs::read_to_string(LOG).unwrap_or_default()
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct Info { offset: i32, size: i32, time: i64, flags: u32 }
@@ -193,17 +207,25 @@ unsafe fn convert(image: P, rotation: i32, max: usize) -> Option<ColorImage> {
 
 /// Decodes frames in order. `show` gets (time in µs, frame producer) and returns false to stop.
 unsafe fn decode_video(path: &Path, max: usize, mut wait: impl FnMut(i64) -> bool, mut show: impl FnMut(ColorImage) -> bool) -> Option<()> {
-    let mut t = Track::open(path, "video/")?;
+    log("video: opening");
+    let Some(mut t) = Track::open(path, "video/") else {
+        log("video: open failed");
+        return None;
+    };
     let (w, h) = (int(t.format, b"width\0")?, int(t.format, b"height\0")?);
     let rotation = int(t.format, b"rotation-degrees\0").unwrap_or(0);
+    log(&format!("video: {w}x{h} rot {rotation}"));
     let mut reader = null_mut();
     if AImageReader_new(w, h, 0x23, 3, &mut reader) != 0 {
         return None;
     }
     let mut window = null_mut();
     AImageReader_getWindow(reader, &mut window);
-    if t.start(window) {
+    let started = t.start(window);
+    log(if started { "video: codec started" } else { "video: codec start failed" });
+    if started {
         let mut idle = 0;
+        let mut first = true;
         while idle < 300 {
             t.feed();
             let mut info = Info::default();
@@ -216,6 +238,10 @@ unsafe fn decode_video(path: &Path, max: usize, mut wait: impl FnMut(i64) -> boo
                 continue;
             }
             idle = 0;
+            if first {
+                first = false;
+                log("video: first output");
+            }
             let end = info.flags & 4 != 0;
             if !wait(info.time) {
                 break;
@@ -230,7 +256,9 @@ unsafe fn decode_video(path: &Path, max: usize, mut wait: impl FnMut(i64) -> boo
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 if !image.is_null() {
+                    log("video: image acquired");
                     let frame = convert(image, rotation, max);
+                    log(if frame.is_some() { "video: frame converted" } else { "video: convert failed" });
                     AImage_delete(image);
                     if let Some(f) = frame {
                         if !show(f) {
@@ -279,6 +307,7 @@ impl Shared {
 }
 
 unsafe fn play_audio(path: &Path, s: &Shared) -> Option<()> {
+    log("audio: opening");
     let mut t = Track::open(path, "audio/")?;
     if !t.start(null_mut()) {
         return None;
@@ -312,6 +341,7 @@ unsafe fn play_audio(path: &Path, s: &Shared) -> Option<()> {
                 if !ok {
                     break;
                 }
+                log("audio: stream opened");
                 AAudioStream_requestStart(stream);
             }
             let mut size = 0;
@@ -337,6 +367,7 @@ pub struct Player {
 
 impl Player {
     pub fn start(path: PathBuf, ctx: egui::Context) -> Player {
+        let _ = std::fs::remove_file(LOG);
         let s = Arc::new(Shared {
             stop: false.into(),
             paused: false.into(),
