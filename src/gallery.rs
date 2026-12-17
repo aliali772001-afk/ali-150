@@ -6,14 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-#[path = "extras.rs"]
-pub mod extras;
-use extras::is_video;
-#[path = "editor.rs"]
-mod editor;
-use editor::Edit;
-#[path = "thumbs.rs"]
-mod thumbs;
+use crate::video::{self, Player};
+
+fn is_video(path: &Path) -> bool {
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+    ["mp4", "m4v", "mov", "3gp", "mkv", "webm"].contains(&ext.as_str())
+}
 
 const ACCENT: Color32 = Color32::from_rgb(0, 122, 110);
 
@@ -27,14 +25,6 @@ enum Tab {
     Library,
     Favorites,
     Albums,
-    Settings,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    All,
-    Photos,
-    Videos,
 }
 
 fn scan(dir: &Path, depth: u8, out: &mut Vec<Photo>) {
@@ -60,6 +50,9 @@ fn scan(dir: &Path, depth: u8, out: &mut Vec<Photo>) {
 }
 
 fn decode(path: &Path, max: u32) -> Option<egui::ColorImage> {
+    if is_video(path) {
+        return video::thumbnail(path, max);
+    }
     let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
     let orientation = dec.orientation().ok();
     let mut img = DynamicImage::from_decoder(dec).ok()?;
@@ -81,11 +74,7 @@ pub struct MiniShell {
     photos: Vec<Photo>,
     scan_rx: Option<Receiver<Vec<Photo>>>,
     last_scan: Instant,
-    jobs: Option<thumbs::Queue>,
-    used: HashMap<Job, u64>,
-    frame: u64,
-    focused: bool,
-    video_error: bool,
+    jobs: Option<Sender<Job>>,
     done: Option<Receiver<Done>>,
     cache: HashMap<Job, Option<egui::TextureHandle>>,
     favorites: HashSet<PathBuf>,
@@ -97,13 +86,8 @@ pub struct MiniShell {
     columns: usize,
     zoom: f32,
     pan: egui::Vec2,
-    kind: Kind,
-    dark: bool,
-    arabic: bool,
-    show_info: bool,
-    error: bool,
-    edit: Option<Edit>,
-    settings_file: Option<PathBuf>,
+    player: Option<Player>,
+    frame: Option<egui::TextureHandle>,
 }
 
 impl Default for MiniShell {
@@ -114,9 +98,6 @@ impl Default for MiniShell {
 
 impl MiniShell {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
-        let settings_file = data_dir.as_ref().map(|d| d.join("settings.txt"));
-        let saved: Vec<u8> = settings_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
         let fav_file = data_dir.map(|d| d.join("favorites.txt"));
         let favorites = fav_file
             .as_ref()
@@ -128,10 +109,6 @@ impl MiniShell {
             scan_rx: None,
             last_scan: Instant::now() - Duration::from_secs(10),
             jobs: None,
-            used: HashMap::new(),
-            frame: 0,
-            focused: true,
-            video_error: false,
             done: None,
             cache: HashMap::new(),
             favorites,
@@ -140,16 +117,11 @@ impl MiniShell {
             album: None,
             open: None,
             shown: Vec::new(),
-            columns: saved.get(2).map_or(3, |&c| (c as usize).clamp(2, 5)),
-            kind: Kind::All,
-            dark: saved.first() == Some(&1),
-            arabic: saved.get(1) == Some(&1),
-            show_info: false,
-            error: false,
-            edit: None,
-            settings_file,
+            columns: 3,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            player: None,
+            frame: None,
         }
     }
 
@@ -167,20 +139,28 @@ impl MiniShell {
     }
 
     fn start_worker(&mut self, ctx: egui::Context) {
-        let dir = self.settings_file.as_ref().and_then(|f| f.parent()).map(|d| d.join("thumbs"));
-        let (q, rx) = thumbs::start(ctx, dir);
-        self.jobs = Some(q);
-        self.done = Some(rx);
+        let (jtx, jrx) = channel::<Job>();
+        let (dtx, drx) = channel::<Done>();
+        std::thread::spawn(move || {
+            for job in jrx {
+                let img = decode(&job.0, job.1);
+                if dtx.send((job, img)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+        self.jobs = Some(jtx);
+        self.done = Some(drx);
     }
 
     fn texture(&mut self, index: usize, max: u32) -> Option<egui::TextureHandle> {
         let job = (self.photos[index].path.clone(), max);
-        self.used.insert(job.clone(), self.frame);
         if let Some(t) = self.cache.get(&job) {
             return t.clone();
         }
-        if let Some(q) = &self.jobs {
-            thumbs::push(q, job.clone());
+        if let Some(tx) = &self.jobs {
+            let _ = tx.send(job.clone());
         }
         self.cache.insert(job, None);
         None
@@ -200,16 +180,16 @@ impl MiniShell {
     fn tile(&mut self, ui: &mut egui::Ui, index: usize, side: f32) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
         if ui.is_rect_visible(rect) {
-            ui.painter().rect_filled(rect, 0.0, Color32::from_gray(if self.dark { 40 } else { 230 }));
-            if is_video(&self.photos[index].path) {
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(32.0), ACCENT);
-            } else
-            if let Some(t) = self.texture(index, 256) {
+            ui.painter().rect_filled(rect, 0.0, Color32::from_gray(230));
+            if let Some(t) = self.texture(index, 240) {
                 let s = t.size_vec2();
                 let m = s.x.min(s.y);
                 let half = vec2(m / s.x, m / s.y) * 0.5;
                 let uv = Rect::from_min_max(pos2(0.5, 0.5) - half, pos2(0.5, 0.5) + half);
                 ui.painter().image(t.id(), rect, uv, Color32::WHITE);
+            }
+            if is_video(&self.photos[index].path) {
+                ui.painter().text(rect.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, "▶", FontId::proportional(20.0), Color32::WHITE);
             }
         }
         resp
@@ -221,7 +201,7 @@ impl MiniShell {
         let side = (ui.available_width() - 2.0 * (n as f32 - 1.0)) / n as f32;
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for &i in &self.shown {
-            let month = self.month(self.photos[i].time);
+            let month = DateTime::<Local>::from(self.photos[i].time).format("%B %Y").to_string();
             match groups.last_mut() {
                 Some((m, v)) if *m == month => v.push(i),
                 _ => groups.push((month, vec![i])),
@@ -236,7 +216,6 @@ impl MiniShell {
                     for &i in row {
                         if self.tile(ui, i, side).clicked() {
                             self.open = Some(i);
-                            self.video_error = false;
                             self.zoom = 1.0;
                             self.pan = egui::Vec2::ZERO;
                         }
@@ -264,7 +243,7 @@ impl MiniShell {
                         if self.tile(ui, items[0], side).clicked() {
                             self.album = Some(dir.clone());
                         }
-                        let name = dir.file_name().and_then(|n| n.to_str()).map(str::to_string).unwrap_or_else(|| self.tr("Storage", "الذاكرة"));
+                        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Storage");
                         ui.strong(name);
                         ui.weak(items.len().to_string());
                     });
@@ -278,20 +257,13 @@ impl MiniShell {
         let pos = self.shown.iter().position(|&i| i == index).unwrap_or(0);
         let path = self.photos[index].path.clone();
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new(self.tr("< Back", "رجوع >")).size(20.0)).clicked() {
+            if ui.button(egui::RichText::new("< Back").size(20.0)).clicked() {
                 self.open = None;
             }
             let date = DateTime::<Local>::from(self.photos[index].time);
-            let full = self.month(self.photos[index].time);
-            ui.label(format!("{} {}", date.format("%d"), full));
+            ui.label(date.format("%d %b %Y  %H:%M").to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fav = self.favorites.contains(&path);
-                if !is_video(&path) && ui.button(self.tr("Edit", "تعديل")).clicked() {
-                    self.start_edit(path.clone());
-                }
-                if ui.button(self.tr("Info", "معلومات")).clicked() {
-                    self.show_info = !self.show_info;
-                }
                 let heart = egui::RichText::new(if fav { "♥" } else { "♡" }).size(28.0).color(ACCENT);
                 if ui.button(heart).clicked() {
                     self.toggle_favorite(path.clone());
@@ -319,29 +291,46 @@ impl MiniShell {
                 self.pan = egui::Vec2::ZERO;
             }
         }
-        if self.show_info {
-            self.info(ui.ctx(), &path);
-        }
-        if is_video(&path) {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(80.0), ACCENT);
-            if resp.clicked() {
-                self.video_error = !play(&path);
-            }
-            if self.video_error {
-                ui.painter().text(rect.center() + vec2(0.0, 70.0), Align2::CENTER_CENTER, self.tr("Could not play this video", "تعذر تشغيل الفيديو"), FontId::proportional(16.0), Color32::RED);
-            }
-            return;
-        }
         // Show the thumbnail until the large version is ready.
-        let small = self.texture(index, 256);
-        if let Some(t) = self.texture(index, 2048).or(small) {
+        let small = self.texture(index, 240);
+        let large = if is_video(&path) {
+            if self.player.as_ref().map_or(true, |p| p.path != path) {
+                self.player = Some(Player::start(path.clone(), ui.ctx().clone()));
+                self.frame = None;
+            }
+            if let Some(p) = &self.player {
+                if let Some(img) = p.frame() {
+                    match &mut self.frame {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => self.frame = Some(ui.ctx().load_texture("video", img, egui::TextureOptions::LINEAR)),
+                    }
+                }
+            }
+            if resp.clicked() {
+                match &self.player {
+                    Some(p) if p.ended() => self.player = None,
+                    Some(p) => p.toggle(),
+                    None => {}
+                }
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            self.zoom = 1.0;
+            self.frame.clone()
+        } else {
+            self.player = None;
+            self.texture(index, 2048)
+        };
+        if let Some(t) = large.or(small) {
             let s = t.size_vec2();
             let fit = (rect.width() / s.x).min(rect.height() / s.y) * self.zoom;
             let target = Rect::from_center_size(rect.center() + self.pan, s * fit);
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter_at(rect).image(t.id(), target, uv, Color32::WHITE);
+            if self.player.as_ref().is_some_and(|p| p.paused() || p.ended()) {
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(64.0), Color32::from_black_alpha(160));
+            }
         } else {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.tr("Loading…", "جارٍ التحميل"), FontId::proportional(16.0), Color32::GRAY);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading…", FontId::proportional(16.0), Color32::GRAY);
         }
     }
 }
@@ -353,22 +342,10 @@ impl eframe::App for MiniShell {
             self.rescan();
         }
         if let Some(list) = self.scan_rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            let current = self.open.and_then(|i| self.photos.get(i)).map(|p| p.path.clone());
             self.photos = list;
             self.scan_rx = None;
-            self.open = current.and_then(|c| self.photos.iter().position(|p| p.path == c));
-            if let Some(q) = &self.jobs {
-                for p in self.photos.iter().filter(|p| !is_video(&p.path)) {
-                    thumbs::push(q, (p.path.clone(), 0));
-                }
-            }
+            self.open = None;
         }
-        // Pick up new files when the app comes back to the front.
-        let focused = ctx.input(|i| i.focused);
-        if focused && !self.focused && self.scan_rx.is_none() {
-            self.rescan();
-        }
-        self.focused = focused;
         // Retry while empty, so photos appear once permission is granted.
         if self.photos.is_empty() {
             if self.scan_rx.is_none() && self.last_scan.elapsed() > Duration::from_secs(2) {
@@ -376,10 +353,8 @@ impl eframe::App for MiniShell {
             }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        self.frame += 1;
-        if self.cache.len() > 600 {
-            let (used, now) = (&self.used, self.frame);
-            self.cache.retain(|k, t| t.is_none() || used.get(k).is_some_and(|&f| f + 120 > now));
+        if self.cache.len() > 400 {
+            self.cache.clear();
         }
         while let Some((job, img)) = self.done.as_ref().and_then(|r| r.try_recv().ok()) {
             if let Some(img) = img {
@@ -388,18 +363,16 @@ impl eframe::App for MiniShell {
             }
         }
 
-        ctx.set_visuals(if self.dark || self.edit.is_some() { egui::Visuals::dark() } else { egui::Visuals::light() });
+        if self.open.is_none() {
+            self.player = None;
+            self.frame = None;
+        }
 
         self.shown = (0..self.photos.len())
             .filter(|&i| {
                 let p = &self.photos[i].path;
-                let kind_ok = match self.kind {
-                    Kind::All => true,
-                    Kind::Photos => !is_video(p),
-                    Kind::Videos => is_video(p),
-                };
-                kind_ok && match self.tab {
-                    Tab::Library | Tab::Settings => true,
+                match self.tab {
+                    Tab::Library => true,
                     Tab::Favorites => self.favorites.contains(p),
                     Tab::Albums => self.album.as_deref() == p.parent(),
                 }
@@ -410,12 +383,12 @@ impl eframe::App for MiniShell {
         egui::TopBottomPanel::top("status").exact_height(34.0).show_separator_line(false).show(ctx, |_| {});
         egui::TopBottomPanel::bottom("tabs").show(ctx, |ui| {
             ui.add_space(8.0);
-            ui.columns(4, |cols| {
-                for (ui, (tab, name)) in cols.iter_mut().zip([(Tab::Library, "Library"), (Tab::Favorites, "Favorites"), (Tab::Albums, "Albums"), (Tab::Settings, "Settings")]) {
+            ui.columns(3, |cols| {
+                for (ui, (tab, name)) in cols.iter_mut().zip([(Tab::Library, "Library"), (Tab::Favorites, "Favorites"), (Tab::Albums, "Albums")]) {
                     ui.vertical_centered(|ui| {
                         let color = if self.tab == tab { ACCENT } else { Color32::GRAY };
-                        let text = egui::RichText::new(self.tr(name, match tab { Tab::Library => "المكتبة", Tab::Favorites => "المفضلة", Tab::Albums => "الألبومات", Tab::Settings => "الإعدادات" })).size(15.0).color(color);
-                        if ui.add(egui::Button::new(text).frame(false).min_size(vec2(70.0, 36.0))).clicked() {
+                        let text = egui::RichText::new(name).size(17.0).color(color);
+                        if ui.add(egui::Button::new(text).frame(false).min_size(vec2(90.0, 36.0))).clicked() {
                             self.tab = tab;
                             self.album = None;
                             self.open = None;
@@ -427,56 +400,39 @@ impl eframe::App for MiniShell {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.edit.is_some() {
-                self.editor(ui);
-                return;
-            }
             if let Some(i) = self.open {
                 self.viewer(ui, i);
                 return;
             }
             let title = match (self.tab, &self.album) {
-                (Tab::Library, _) => self.tr("Library", "المكتبة"),
-                (Tab::Favorites, _) => self.tr("Favorites", "المفضلة"),
-                (Tab::Settings, _) => self.tr("Settings", "الإعدادات"),
+                (Tab::Library, _) => "Library".to_string(),
+                (Tab::Favorites, _) => "Favorites".to_string(),
                 (_, Some(a)) => a.file_name().and_then(|n| n.to_str()).unwrap_or("Album").to_string(),
-                _ => self.tr("Albums", "الألبومات"),
+                _ => "Albums".to_string(),
             };
             ui.horizontal(|ui| {
                 if self.album.is_some() && ui.button("<").clicked() {
                     self.album = None;
                 }
                 ui.label(egui::RichText::new(title).size(30.0).strong());
-            });
-            if self.tab == Tab::Settings {
-                self.settings(ui);
-                return;
-            }
-            ui.horizontal(|ui| {
-                for (k, en, ar) in [(Kind::All, "All", "الكل"), (Kind::Photos, "Photos", "الصور"), (Kind::Videos, "Videos", "الفيديو")] {
-                    let name = self.tr(en, ar);
-                    ui.selectable_value(&mut self.kind, k, name);
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⟳").clicked() {
+                        self.rescan();
+                    }
+                    if ui.button(format!("{} per row", self.columns)).clicked() {
+                        self.columns = if self.columns >= 5 { 2 } else { self.columns + 1 };
+                    }
+                });
             });
             egui::ScrollArea::vertical().id_salt((self.tab as u8, &self.album)).show(ui, |ui| {
                 if self.tab == Tab::Albums && self.album.is_none() {
                     self.albums(ui);
                 } else if self.shown.is_empty() {
-                    ui.weak(self.tr("Nothing here yet. Allow photo access", "لا يوجد شيء، اسمح بالوصول إلى الصور"));
+                    ui.weak("No photos yet. Allow photo access, then tap ⟳.");
                 } else {
                     self.grid(ui);
                 }
             });
         });
     }
-}
-
-#[cfg(not(target_os = "android"))]
-fn play(_: &Path) -> bool {
-    false
-}
-
-#[cfg(target_os = "android")]
-fn play(path: &Path) -> bool {
-    crate::play_video(path)
 }

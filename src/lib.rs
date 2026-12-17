@@ -1,4 +1,5 @@
 mod gallery;
+mod video;
 pub use gallery::MiniShell;
 use eframe::egui;
 
@@ -9,7 +10,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 
     let _ = request_storage_permissions(&app);
 
-    let _ = APP.set(app.clone());
     let data_dir = app.internal_data_path();
 
     let options = eframe::NativeOptions {
@@ -22,7 +22,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         "Ali 150",
         options,
         Box::new(|cc| {
-            gallery::extras::fonts(&cc.egui_ctx);
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
             Ok(Box::new(MiniShell::new(data_dir)))
         }),
     );
@@ -67,14 +67,3 @@ fn request_storage_permissions(
     Ok(())
 }
 
-
-#[cfg(target_os = "android")]
-static APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "android")]
-mod video;
-
-#[cfg(target_os = "android")]
-pub(crate) fn play_video(path: &std::path::Path) -> bool {
-    APP.get().is_some_and(|a| video::play(a.vm_as_ptr().cast(), a.activity_as_ptr().cast(), &path.to_string_lossy()).unwrap_or(false))
-}
